@@ -99,3 +99,28 @@ class TestDriftDetector:
 
         result = detector.compute_drift()
         assert result is None
+
+    def test_report_uses_plain_python_types(self):
+        """
+        Regression: when PSI is low, `is_drifting` is decided by the KS p-value,
+        which scipy returns as a numpy scalar. A `numpy.bool` leaking into the
+        report crashed FastAPI's JSON encoder on /api/models/health and
+        /api/models/predict/batch with a 500.
+        """
+        from fastapi.encoders import jsonable_encoder
+
+        probe_X = lhs_sample(500)
+        detector = DriftDetector(window_size=200)
+        detector.calibrate(probe_X)
+        # Same distribution as the baseline → low PSI, KS decides is_drifting
+        detector.observe(probe_X[:200])
+        report = detector.compute_drift()
+        assert report is not None
+
+        assert type(report.overall_drift_detected) is bool
+        for s in report.feature_scores:
+            assert type(s.is_drifting) is bool
+            assert type(s.psi) is float
+            assert type(s.ks_p_value) is float
+            assert type(s.ks_statistic) is float
+        jsonable_encoder({"feature_scores": [vars(s) for s in report.feature_scores]})

@@ -159,13 +159,16 @@ class DriftDetector:
             baseline_vals = self._baseline[:, i]
             current_vals = current_matrix[:, i]
 
-            # KS test
-            ks_stat, ks_p = stats.ks_2samp(baseline_vals, current_vals)
+            # KS test. scipy returns numpy scalars: convert to plain Python
+            # types so comparisons below yield `bool`, not `numpy.bool` —
+            # numpy bools crash FastAPI's JSON encoder (/health, /predict).
+            ks_result = stats.ks_2samp(baseline_vals, current_vals)
+            ks_stat, ks_p = float(ks_result[0]), float(ks_result[1])
 
             # PSI
-            psi = _compute_psi(baseline_vals, current_vals)
+            psi = float(_compute_psi(baseline_vals, current_vals))
 
-            is_drifting = psi > PSI_MINOR or ks_p < 0.05
+            is_drifting = bool(psi > PSI_MINOR or ks_p < 0.05)
             severity = _severity_label(psi, ks_p)
 
             feature_scores.append(FeatureDriftScore(
