@@ -236,7 +236,7 @@ const FleetTab = ({ maxBatch }: { maxBatch: number }) => {
       for (let start = 0; start < drives.length; start += maxBatch) {
         const chunk = drives.slice(start, start + maxBatch);
         const res = await apiFetch<BatchPredictionResponse>('/api/models/predict/batch', {
-          method: 'POST', body: { drives: chunk },
+          method: 'POST', body: { drives: chunk }, timeoutMs: 60_000,
         });
         res.predictions.forEach((p, i) => out.push({ ...p, drive_model: chunk[i].drive_model, row: start + i + 1 }));
       }
@@ -577,7 +577,7 @@ const AutopsyTab = ({ fingerprint, onProbed }: { fingerprint: Fingerprint | null
     try {
       const data = await apiFetch<{
         fingerprint_id: string; novelty_threshold: number | null; wasserstein_to_previous: number | null;
-      }>('/api/models/probe', { method: 'POST', admin: true });
+      }>('/api/models/probe', { method: 'POST', admin: true, timeoutMs: 60_000 });
       const shift = data.wasserstein_to_previous !== null ? ` · baseline shift W1 ${data.wasserstein_to_previous.toFixed(2)}` : '';
       setProbeResult({ ok: true, text: `Fingerprint ${data.fingerprint_id} · threshold ${data.novelty_threshold?.toFixed(3)}${shift}` });
       onProbed();
@@ -799,9 +799,16 @@ export default function DataCenterGuardian() {
     if (dh.status === 'fulfilled') setDriftHistory(dh.value);
   }, [alertFilter]);
 
-  // Poll every few seconds, but only while the browser tab is visible.
+  // Poll every few seconds, but only while the browser tab is visible, and
+  // never start a new round while the previous one is still in flight — on a
+  // slow backend overlapping rounds would pile up and starve user actions.
   useEffect(() => {
-    const tick = () => { if (!document.hidden) void refresh(); };
+    let inFlight = false;
+    const tick = () => {
+      if (document.hidden || inFlight) return;
+      inFlight = true;
+      void refresh().finally(() => { inFlight = false; });
+    };
     const first = setTimeout(tick, 0);
     const interval = setInterval(tick, POLL_MS);
     document.addEventListener('visibilitychange', tick);

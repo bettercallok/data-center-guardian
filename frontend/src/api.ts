@@ -53,9 +53,13 @@ function describeError(status: number, body: unknown): string {
   return `server error (${status})`;
 }
 
+// A request that never answers (e.g. a sleeping or overloaded Hugging Face
+// Space) must not leave the UI stuck in a loading state forever.
+export const DEFAULT_TIMEOUT_MS = 20_000;
+
 export async function apiFetch<T>(
   path: string,
-  options: { method?: string; body?: unknown; admin?: boolean; signal?: AbortSignal } = {},
+  options: { method?: string; body?: unknown; admin?: boolean; signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<T> {
   const headers: Record<string, string> = {};
   if (options.body !== undefined) headers['Content-Type'] = 'application/json';
@@ -64,28 +68,49 @@ export async function apiFetch<T>(
     if (key) headers['X-API-Key'] = key;
   }
 
-  let res: Response;
-  try {
-    res = await fetch(`${API_URL}${path}`, {
-      method: options.method ?? 'GET',
-      headers,
-      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-      signal: options.signal,
-    });
-  } catch {
-    throw new ApiError(0, 'failed to connect to the inference server.');
+  // Abort on timeout or when the caller's own signal fires, whichever is first.
+  const ctrl = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const onCallerAbort = () => ctrl.abort();
+  if (options.signal) {
+    if (options.signal.aborted) ctrl.abort();
+    else options.signal.addEventListener('abort', onCallerAbort, { once: true });
   }
 
-  if (!res.ok) {
-    let body: unknown = null;
+  try {
+    let res: Response;
     try {
-      body = await res.json();
+      res = await fetch(`${API_URL}${path}`, {
+        method: options.method ?? 'GET',
+        headers,
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        signal: ctrl.signal,
+      });
     } catch {
-      /* non-JSON error body */
+      if (timedOut) throw new ApiError(0, 'the inference server took too long to respond — it may be waking up, retry in a moment.');
+      throw new ApiError(0, 'failed to connect to the inference server.');
     }
-    throw new ApiError(res.status, describeError(res.status, body));
+
+    if (!res.ok) {
+      let body: unknown = null;
+      try {
+        body = await res.json();
+      } catch {
+        /* non-JSON error body */
+      }
+      throw new ApiError(res.status, describeError(res.status, body));
+    }
+    try {
+      return (await res.json()) as T;
+    } catch {
+      if (timedOut) throw new ApiError(0, 'the inference server took too long to respond — retry in a moment.');
+      throw new ApiError(res.status, 'unexpected response from the inference server.');
+    }
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener('abort', onCallerAbort);
   }
-  return (await res.json()) as T;
 }
 
 export function errorMessage(e: unknown): string {
